@@ -87,7 +87,6 @@ jobs:
           -p:Version=$env:BUILD_VERSION
           -p:AssemblyVersion=$env:BUILD_ASSEMBLY_VERSION
           -p:FileVersion=$env:BUILD_ASSEMBLY_VERSION
-          -p:IncludeSourceRevisionInInformationalVersion=false
 
       - name: Test
         run: |
@@ -118,7 +117,6 @@ jobs:
               -p:Version=$env:BUILD_VERSION `
               -p:AssemblyVersion=$env:BUILD_ASSEMBLY_VERSION `
               -p:FileVersion=$env:BUILD_ASSEMBLY_VERSION `
-              -p:IncludeSourceRevisionInInformationalVersion=false `
               -p:PackageOutputPath=$env:ARTIFACTS
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
