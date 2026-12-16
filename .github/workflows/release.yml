@@ -1,0 +1,224 @@
+name: Release
+run-name: Release from run ${{ inputs.run-id }}${{ inputs.dry-run && ' (dry run)' || '' }}
+
+# Publishes the packages built by a CI (master) or PR workflow run to nuget.org,
+# replacing AppVeyor's deployment button. See RELEASING.md.
+#
+#   validate        checks the run and its packages, shows what will be published
+#   publish         waits for approval in the "nuget" environment, then pushes
+#                   to nuget.org using trusted publishing (no stored API key)
+#   github-release  stable releases only: tags v<version> on the built commit
+#                   and creates a GitHub Release with the packages attached
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: ID of the CI or PR workflow run to release (the number in .../actions/runs/<id>)
+        required: true
+        type: string
+      dry-run:
+        description: Validate only, do not publish
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.packages.outputs.version }}
+      prerelease: ${{ steps.run.outputs.prerelease }}
+      commit: ${{ steps.run.outputs.commit }}
+    steps:
+      - name: Check workflow run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || fail "run-id must be a numeric workflow run ID, got '$RUN_ID'"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID") || fail "Run $RUN_ID not found in $GITHUB_REPOSITORY"
+
+          workflow=$(jq -r '.path | split("/") | last | split("@") | first' <<<"$run")
+          conclusion=$(jq -r '.conclusion' <<<"$run")
+          branch=$(jq -r '.head_branch' <<<"$run")
+          commit=$(jq -r '.head_sha' <<<"$run")
+          head_repo=$(jq -r '.head_repository.full_name' <<<"$run")
+          url=$(jq -r '.html_url' <<<"$run")
+
+          [[ "$conclusion" == "success" ]] || fail "Run $RUN_ID did not succeed (conclusion: $conclusion)"
+          case "$workflow" in
+            ci.yml)
+              [[ "$branch" == "$DEFAULT_BRANCH" && "$head_repo" == "$GITHUB_REPOSITORY" ]] \
+                || fail "Stable releases must come from a CI run on $DEFAULT_BRANCH (run is on $head_repo:$branch)"
+              prerelease=false ;;
+            pr.yml)
+              prerelease=true ;;
+            *)
+              fail "Run $RUN_ID is from $workflow; only ci.yml (stable) and pr.yml (beta) runs can be released" ;;
+          esac
+
+          {
+            echo "prerelease=$prerelease"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Source run"
+            echo "- Run: [$workflow #$(jq -r '.run_number' <<<"$run")]($url)"
+            echo "- Branch: \`$head_repo:$branch\`"
+            echo "- Commit: \`$commit\`"
+            echo "- Release type: $([[ $prerelease == true ]] && echo 'beta (prerelease)' || echo stable)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Check packages
+        id: packages
+        env:
+          PRERELEASE: ${{ steps.run.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          shopt -s nullglob
+
+          packages=(packages/*.nupkg)
+          (( ${#packages[@]} > 0 )) || fail "The run's packages artifact contains no .nupkg files"
+
+          declare -A ids=()
+          versions=()
+          for package in "${packages[@]}"; do
+            nuspec=$(unzip -p "$package" '*.nuspec')
+            id=$(grep -oPm1 '(?<=<id>)[^<]+' <<<"$nuspec")
+            version=$(grep -oPm1 '(?<=<version>)[^<]+' <<<"$nuspec")
+            ids[$id]=$version
+            versions+=("$version")
+          done
+
+          version=$(printf '%s\n' "${versions[@]}" | sort -u)
+          [[ $(wc -l <<<"$version") -eq 1 ]] || fail "Packages have mixed versions: $(echo $version)"
+
+          if [[ "$PRERELEASE" == "true" ]]; then
+            [[ "$version" == *-* ]] || fail "PR build produced a stable version ($version)"
+          else
+            [[ "$version" =~ ^[0-9]+(\.[0-9]+){2,3}$ ]] || fail "CI build produced a non-stable version ($version)"
+          fi
+
+          for id in "${!ids[@]}"; do
+            lower_id=${id,,}
+            lower_version=${version,,}
+            index=$(curl -sf "https://api.nuget.org/v3-flatcontainer/$lower_id/index.json" || echo '{"versions":[]}')
+            if jq -e --arg v "$lower_version" '.versions | index($v)' <<<"$index" > /dev/null; then
+              fail "$id $version is already published on nuget.org"
+            fi
+            if [[ "$PRERELEASE" != "true" ]]; then
+              latest=$(jq -r '.versions[] | select(contains("-") | not)' <<<"$index" | sort -V | tail -n1)
+              if [[ -n "$latest" && "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -n1)" != "$version" ]]; then
+                fail "$id $version is not newer than the latest published version $latest"
+              fi
+            fi
+          done
+
+          echo "Validated ${#packages[@]} packages at version $version (prerelease: $PRERELEASE)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Packages to publish: \`$version\`"
+            for package in "${packages[@]}"; do echo "- \`$(basename "$package")\`"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check tag
+        if: ${{ steps.run.outputs.prerelease == 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.packages.outputs.version }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::Tag $TAG already exists"
+            exit 1
+          fi
+
+      - name: Upload validated packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-packages
+          path: packages/*.nupkg
+          if-no-files-found: error
+
+  publish:
+    name: Publish to nuget.org
+    needs: validate
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    environment:
+      name: nuget
+      url: https://www.nuget.org/packages/LightBlue/${{ needs.validate.outputs.version }}
+    permissions:
+      id-token: write # trusted publishing (OIDC)
+    steps:
+      - name: Download validated packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-packages
+          path: packages
+
+      - name: NuGet login (trusted publishing)
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Push packages
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          # --skip-duplicate lets a re-run complete a partially failed push
+          for package in packages/*.nupkg; do
+            dotnet nuget push "$package" --api-key "$NUGET_API_KEY" \
+              --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done
+
+  github-release:
+    name: Tag & GitHub Release
+    needs: [validate, publish]
+    if: ${{ !inputs.dry-run && needs.validate.outputs.prerelease == 'false' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download validated packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-packages
+          path: packages
+
+      - name: Create tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+        run: |
+          gh release create "v$VERSION" packages/*.nupkg \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$COMMIT" \
+            --title "LightBlue $VERSION" \
+            --generate-notes
