@@ -1,0 +1,24 @@
+name: CI
+
+# Builds every push to master. Each run consumes one build number (see
+# .github/versioning.env). Packages are kept as a run artifact and are only
+# published to nuget.org through the release workflow.
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+      actions: read
