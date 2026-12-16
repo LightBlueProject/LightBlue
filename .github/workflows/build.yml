@@ -1,0 +1,154 @@
+name: Build
+
+# Shared build used by ci.yml (master) and pr.yml (pull requests):
+# restore, build, test and pack, then upload the packages as the "packages"
+# artifact for the release workflow to publish.
+
+on:
+  workflow_call:
+    outputs:
+      version:
+        description: Version produced by this build
+        value: ${{ jobs.build.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, test & pack
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read # pull request builds read the CI workflow's run counter
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      Configuration: Release
+      ARTIFACTS: ${{ github.workspace }}\artifacts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compute version
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          $settings = @{}
+          foreach ($line in Get-Content .github/versioning.env) {
+            if ($line -match '^\s*([A-Z_]+)\s*=\s*(\S+)\s*$') { $settings[$Matches[1]] = $Matches[2] }
+          }
+          $prefix = $settings['VERSION_PREFIX']
+          if (-not $prefix) { throw 'VERSION_PREFIX is missing from .github/versioning.env' }
+          $offset = [int]$settings['BUILD_NUMBER_OFFSET']
+
+          if ($env:EVENT_NAME -eq 'pull_request') {
+            # Next CI build number, not consumed (AppVeyor: do_not_increment_build_number)
+            $last = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?per_page=1" --jq '.workflow_runs[0].run_number // 0' 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              # 404 until ci.yml exists on the default branch (e.g. the PR that introduces it)
+              if ("$last" -notmatch 'HTTP 404') { throw "Could not read the CI workflow run counter: $last" }
+              Write-Host '::warning::ci.yml not found on the default branch; assuming no CI runs yet'
+              $last = 0
+              $global:LASTEXITCODE = 0
+            }
+            $counter = [int]"$last" + 1
+            $suffix = -join (1..8 | ForEach-Object { [char](Get-Random -Minimum 97 -Maximum 123) })
+          } else {
+            $counter = [int]$env:RUN_NUMBER
+            $suffix = ''
+          }
+
+          $assemblyVersion = "$prefix.$($counter + $offset).0"
+          $version = if ($suffix) { "$assemblyVersion-$suffix" } else { $assemblyVersion }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "BUILD_VERSION=$version" >> $env:GITHUB_ENV
+          "BUILD_ASSEMBLY_VERSION=$assemblyVersion" >> $env:GITHUB_ENV
+          "### Version ``$version``" >> $env:GITHUB_STEP_SUMMARY
+          Write-Host "Version: $version (assembly $assemblyVersion)"
+
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+
+      - uses: NuGet/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
+
+      - name: Restore
+        run: nuget restore LightBlue.sln -NonInteractive
+
+      - name: Build
+        run: >
+          msbuild LightBlue.sln -m -nologo -v:minimal
+          -p:Configuration=$env:Configuration
+          -p:Version=$env:BUILD_VERSION
+          -p:AssemblyVersion=$env:BUILD_ASSEMBLY_VERSION
+          -p:FileVersion=$env:BUILD_ASSEMBLY_VERSION
+          -p:IncludeSourceRevisionInInformationalVersion=false
+
+      - name: Test
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vstest = & $vswhere -latest -products * -find '**\TestPlatform\vstest.console.exe' | Select-Object -First 1
+          if (-not $vstest) { throw 'vstest.console.exe not found' }
+          & $vstest "LightBlue.Tests\bin\$env:Configuration\net48\LightBlue.Tests.dll" /logger:trx /ResultsDirectory:TestResults
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: TestResults/*.trx
+          if-no-files-found: warn
+
+      - name: Pack
+        run: |
+          # Pack SDK-style projects only; the classic TestWebRole has no Pack target.
+          # Projects with IsPackable=false are skipped by the Pack target itself.
+          $projects = Get-ChildItem -Recurse -Filter *.csproj |
+            Where-Object { $_.FullName -notmatch '\\packages\\' -and (Get-Content $_.FullName -Raw) -match '<Project\s+Sdk=' }
+          foreach ($project in $projects) {
+            msbuild $project.FullName -t:Pack -nologo -v:minimal `
+              -p:NoBuild=true `
+              -p:Configuration=$env:Configuration `
+              -p:Version=$env:BUILD_VERSION `
+              -p:AssemblyVersion=$env:BUILD_ASSEMBLY_VERSION `
+              -p:FileVersion=$env:BUILD_ASSEMBLY_VERSION `
+              -p:IncludeSourceRevisionInInformationalVersion=false `
+              -p:PackageOutputPath=$env:ARTIFACTS
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $packages = Get-ChildItem $env:ARTIFACTS -Filter *.nupkg | Sort-Object Name
+          if (-not $packages) { throw 'No packages were produced' }
+          "#### Packages" >> $env:GITHUB_STEP_SUMMARY
+          $packages | ForEach-Object { "- ``$($_.Name)``" >> $env:GITHUB_STEP_SUMMARY }
+
+      - name: Write build info
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          [ordered]@{
+            version         = $env:BUILD_VERSION
+            assemblyVersion = $env:BUILD_ASSEMBLY_VERSION
+            prerelease      = $env:BUILD_VERSION.Contains('-')
+            event           = $env:GITHUB_EVENT_NAME
+            ref             = $env:GITHUB_REF
+            commit          = $env:HEAD_SHA
+            pullRequest     = $env:PR_NUMBER
+            runId           = $env:GITHUB_RUN_ID
+          } | ConvertTo-Json | Set-Content (Join-Path $env:ARTIFACTS 'build-info.json')
+
+      - name: Upload packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: |
+            artifacts/*.nupkg
+            artifacts/build-info.json
+          if-no-files-found: error

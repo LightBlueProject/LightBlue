@@ -1,0 +1,22 @@
+name: PR
+
+# Builds pull requests as prerelease versions (5.0.N.0-xxxxxxxx) without
+# consuming a build number.
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+      actions: read
