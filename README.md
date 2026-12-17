@@ -1,5 +1,8 @@
 LightBlue
 =========
+[![CI](https://github.com/LightBlueProject/LightBlue/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/LightBlueProject/LightBlue/actions/workflows/ci.yml)
+[![NuGet](https://img.shields.io/nuget/v/LightBlue.svg)](https://www.nuget.org/packages/LightBlue)
+
 LightBlue is an alternate approach for Azure development to the Azure emulator. 
 
 Features
@@ -38,3 +41,7 @@ We have found the storage emulator to have some significant performance issues. 
 
 LightBlue also removes some of the limitations we've experienced in using the emulator. The compute emulator only allows control at the deployment level, which may contain many roles. With LightBlue roles can be individually stopped and started. This kind of fine grained control is useful when dealing with a system with multiple components.
 
+
+Building and Releasing
+----------------------
+LightBlue is built by GitHub Actions on every push to `master` and every pull request. Packages are published to nuget.org on demand, see [RELEASING.md](RELEASING.md).

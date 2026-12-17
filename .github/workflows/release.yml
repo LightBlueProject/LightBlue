@@ -1,8 +1,8 @@
 name: Release
 run-name: Release from run ${{ inputs.run-id }}${{ inputs.dry-run && ' (dry run)' || '' }}
 
-# Publishes the packages built by a CI (master) or PR workflow run to nuget.org,
-# replacing AppVeyor's deployment button. See RELEASING.md.
+# Publishes the packages built by a CI (master) or PR workflow run to nuget.org.
+# See RELEASING.md.
 #
 #   validate        checks the run and its packages, shows what will be published
 #   publish         waits for approval in the "nuget" environment, then pushes
