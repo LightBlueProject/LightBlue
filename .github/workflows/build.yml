@@ -48,7 +48,7 @@ jobs:
           $offset = [int]$settings['BUILD_NUMBER_OFFSET']
 
           if ($env:EVENT_NAME -eq 'pull_request') {
-            # Next CI build number, not consumed (AppVeyor: do_not_increment_build_number)
+            # Next CI build number, not consumed by pull request builds
             $last = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?per_page=1" --jq '.workflow_runs[0].run_number // 0' 2>&1
             if ($LASTEXITCODE -ne 0) {
               # 404 until ci.yml exists on the default branch (e.g. the PR that introduces it)
